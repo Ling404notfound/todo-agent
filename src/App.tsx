@@ -1,85 +1,147 @@
-import { useRef, useState, type KeyboardEvent } from "react";
-import type { ChatMessage } from "../shared/chat.ts";
-import { requestReply } from "./chat-client.ts";
-import { ChatHistory } from "./ChatHistory.tsx";
+import { useCallback, useEffect, useRef, useState } from "react";
+import type { Task } from "../shared/task.ts";
+import { ChatPanel } from "./ChatPanel.tsx";
+import { fetchTasks } from "./task-client.ts";
+import { filters, taskMatches, type TaskFilter } from "./task-view.ts";
+import { TaskWorkbench } from "./TaskWorkbench.tsx";
 
-function isSendShortcut(event: KeyboardEvent<HTMLTextAreaElement>) {
-  // 中文输入法会用 Enter 确认选词，部分浏览器此时只报告键码 229。
-  const composing = event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229;
-  return event.key === "Enter" && !event.shiftKey && !composing;
+const storageKey = "xiaoming.workspace.filter";
+const glyphs: Record<TaskFilter, string> = {
+  all: "▤",
+  today: "◷",
+  upcoming: "↗",
+  overdue: "!",
+  completed: "✓",
+  high: "▰",
+  medium: "▰",
+  low: "▰",
+};
+
+function initialFilter(): TaskFilter {
+  try {
+    return filters.find(({ id }) => id === localStorage.getItem(storageKey))?.id ?? "all";
+  } catch {
+    return "all";
+  }
 }
 
 export default function App() {
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
-  const [draft, setDraft] = useState("");
-  const [pending, setPending] = useState(false);
+  const [data, setData] = useState<{ tasks: Task[]; today: string }>({ tasks: [], today: "" });
+  const [loading, setLoading] = useState(true);
+  const [ready, setReady] = useState(false);
   const [error, setError] = useState("");
-  const input = useRef<HTMLTextAreaElement>(null);
+  const [filter, setFilter] = useState<TaskFilter>(initialFilter);
+  const [view, setView] = useState<"tasks" | "chat">("tasks");
+  const [chatFocus, setChatFocus] = useState(0);
+  const request = useRef(0);
 
-  async function send(text: string) {
-    const content = text.trim();
-    if (!content || pending) return;
-    const outgoing: ChatMessage[] = [...messages, { role: "user", content }];
-    setMessages(outgoing);
-    setDraft("");
-    setPending(true);
-    setError("");
+  const refresh = useCallback(async () => {
+    const token = ++request.current;
     try {
-      const answer = await requestReply(outgoing);
-      setMessages([...outgoing, { role: "assistant", content: answer }]);
-    } catch (cause) {
-      setMessages(messages);
-      setDraft(text);
-      setError(cause instanceof Error ? `发送失败：${cause.message}` : "发送失败，请重试。");
+      const result = await fetchTasks();
+      if (token !== request.current) return;
+      setData({ tasks: result.tasks, today: result.today ?? "" });
+      setReady(true);
+      setError("");
+    } catch {
+      if (token === request.current) setError("任务暂时无法刷新，请重试。");
     } finally {
-      setPending(false);
-      requestAnimationFrame(() => input.current?.focus());
+      if (token === request.current) setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void refresh();
+    const update = () => {
+      if (!document.hidden) void refresh();
+    };
+    document.addEventListener("visibilitychange", update);
+    const timer = window.setInterval(update, 60_000);
+    return () => {
+      request.current += 1;
+      document.removeEventListener("visibilitychange", update);
+      window.clearInterval(timer);
+    };
+  }, [refresh]);
+
+  function updateFilter(next: TaskFilter) {
+    setFilter(next);
+    try {
+      localStorage.setItem(storageKey, next);
+    } catch {
+      /* 页面内筛选仍可用。 */
     }
   }
 
+  function navItems(items: typeof filters) {
+    return items.map(({ id, label }) => (
+      <button
+        type="button"
+        key={id}
+        className="nav-item"
+        data-filter={id}
+        aria-pressed={id === filter}
+        onClick={() => updateFilter(id)}
+      >
+        <span className="nav-glyph" aria-hidden="true">
+          {glyphs[id]}
+        </span>
+        <span>{label}</span>
+        <span className="nav-count">
+          {ready ? data.tasks.filter((task) => taskMatches(task, id, data.today)).length : "–"}
+        </span>
+      </button>
+    ));
+  }
+  const priority = ({ id }: { id: TaskFilter }) => id === "high" || id === "medium" || id === "low";
+
   return (
-    <div className="app">
-      <header>
-        <img src="/logo.png" alt="" />
-        <strong>TokeNow</strong>
-        <span>小明智能体</span>
-      </header>
-      <main>
-        <ChatHistory messages={messages} pending={pending} onSelectPrompt={send} />
-        <div className="compose">
-          {error && (
-            <p className="error" role="alert">
-              {error}
-            </p>
-          )}
-          <form
-            onSubmit={(event) => {
-              event.preventDefault();
-              void send(draft);
-            }}
-          >
-            <textarea
-              aria-label="消息"
-              ref={input}
-              placeholder="输入消息…"
-              rows={2}
-              value={draft}
-              readOnly={pending}
-              onChange={(event) => setDraft(event.target.value)}
-              onKeyDown={(event) => {
-                if (isSendShortcut(event)) {
-                  event.preventDefault();
-                  void send(draft);
-                }
-              }}
-            />
-            <button className="send" disabled={pending || !draft.trim()} aria-label="发送消息">
-              ↑
-            </button>
-          </form>
-          <small>Enter 发送 · Shift + Enter 换行</small>
+    <div className="workspace" data-mobile-view={view}>
+      <header className="workspace-header">
+        <div className="brand">
+          <img className="brand-icon" src="/taskflow.svg" alt="" />
+          <div>
+            <strong>TaskFlow</strong>
+            <span>AI 任务工作台</span>
+          </div>
         </div>
+        <nav className="mobile-switch" aria-label="工作台视图">
+          <button type="button" aria-pressed={view === "tasks"} onClick={() => setView("tasks")}>
+            任务
+          </button>
+          <button type="button" aria-pressed={view === "chat"} onClick={() => setView("chat")}>
+            智能体
+          </button>
+        </nav>
+        {data.today && <time dateTime={data.today}>{data.today.replaceAll("-", " / ")}</time>}
+      </header>
+      <aside className="workspace-nav">
+        <nav aria-label="任务筛选">
+          <div className="nav-label">任务视图</div>
+          <div className="nav-group">{navItems(filters.filter((item) => !priority(item)))}</div>
+          <div className="nav-label priority-heading">优先级</div>
+          <div className="nav-group">{navItems(filters.filter(priority))}</div>
+        </nav>
+        <p className="nav-footnote">任务和子任务分别计数</p>
+      </aside>
+      <main className="task-pane" aria-label="任务工作台">
+        <TaskWorkbench
+          tasks={data.tasks}
+          today={data.today}
+          filter={filter}
+          loading={loading}
+          error={error}
+          refresh={refresh}
+          onFilter={updateFilter}
+          onUseAI={() => {
+            setView("chat");
+            setChatFocus((count) => count + 1);
+          }}
+        />
       </main>
+      <aside className="assistant-pane" aria-label="AI 对话面板">
+        <ChatPanel onTasksChanged={refresh} focusRequest={chatFocus} />
+      </aside>
     </div>
   );
 }

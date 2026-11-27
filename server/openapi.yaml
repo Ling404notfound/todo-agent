@@ -1,22 +1,51 @@
 openapi: 3.1.0
 info:
-  title: 小明智能体任务 API
-  version: 1.0.0
+  title: TaskFlow 任务 API
+  version: 1.1.0
 servers:
   - url: http://127.0.0.1:3000
 paths:
   /api/tasks:
     get:
       operationId: listTasks
-      summary: 按创建顺序列出全部任务，包括已完成任务
+      summary: 按创建顺序列出任务，可组合筛选
+      parameters:
+        - name: done
+          in: query
+          schema: { type: boolean }
+        - name: dueDate
+          in: query
+          schema: { $ref: "#/components/schemas/Date" }
+        - name: dueBefore
+          in: query
+          description: 截止日严格早于此日期，未设置截止日的任务不匹配
+          schema: { $ref: "#/components/schemas/Date" }
+        - name: dueAfter
+          in: query
+          description: 截止日严格晚于此日期，未设置截止日的任务不匹配
+          schema: { $ref: "#/components/schemas/Date" }
+        - name: priority
+          in: query
+          schema: { $ref: "#/components/schemas/Priority" }
+        - name: effort
+          in: query
+          schema: { $ref: "#/components/schemas/Effort" }
+        - name: parentId
+          in: query
+          schema: { $ref: "#/components/schemas/TaskId" }
       responses:
         "200":
-          description: 任务列表；空列表为 []
+          description: 任务列表，空列表为 []
+          headers:
+            X-Task-Date:
+              description: 服务端任务时区中的当天日期
+              schema: { $ref: "#/components/schemas/Date" }
           content:
             application/json:
               schema:
                 type: array
                 items: { $ref: "#/components/schemas/Task" }
+        "400": { $ref: "#/components/responses/BadRequest" }
     post:
       operationId: createTask
       summary: 创建一条未完成任务
@@ -24,12 +53,7 @@ paths:
         required: true
         content:
           application/json:
-            schema:
-              type: object
-              additionalProperties: false
-              required: [title]
-              properties:
-                title: { $ref: "#/components/schemas/Title" }
+            schema: { $ref: "#/components/schemas/CreateTask" }
       responses:
         "201":
           description: 新建的任务
@@ -37,26 +61,51 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Task" }
         "400": { $ref: "#/components/responses/BadRequest" }
-  /api/tasks/{id}:
-    parameters:
-      - name: id
-        in: path
-        required: true
-        schema: { type: string }
-    patch:
-      operationId: updateTask
-      summary: 修改标题或完成状态
+        "409": { $ref: "#/components/responses/Conflict" }
+  /api/tasks/tree:
+    post:
+      operationId: createTaskTree
+      summary: 一次持久化父任务及直接子任务
       requestBody:
         required: true
         content:
           application/json:
             schema:
               type: object
-              minProperties: 1
               additionalProperties: false
+              required: [parent, children]
               properties:
-                title: { $ref: "#/components/schemas/Title" }
-                done: { type: boolean }
+                parent: { $ref: "#/components/schemas/TreeEntry" }
+                children:
+                  type: array
+                  minItems: 1
+                  maxItems: 20
+                  items: { $ref: "#/components/schemas/TreeEntry" }
+      responses:
+        "201":
+          description: 已保存的父任务与子任务
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [parent, children]
+                properties:
+                  parent: { $ref: "#/components/schemas/Task" }
+                  children:
+                    type: array
+                    items: { $ref: "#/components/schemas/Task" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+  /api/tasks/{id}:
+    parameters:
+      - $ref: "#/components/parameters/Id"
+    patch:
+      operationId: updateTask
+      summary: 修改标题、完成状态或其他属性
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/UpdateTask" }
       responses:
         "200":
           description: 更新后的任务
@@ -65,27 +114,144 @@ paths:
               schema: { $ref: "#/components/schemas/Task" }
         "400": { $ref: "#/components/responses/BadRequest" }
         "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
     delete:
       operationId: deleteTask
-      summary: 删除一条任务
+      summary: 删除普通任务，含子任务时返回待确认范围
       responses:
         "204":
           description: 删除成功，响应体为空
         "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: 父任务尚未删除。客户端选择处理方式后提交返回的版本
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [error, confirmation]
+                properties:
+                  error: { type: string }
+                  confirmation: { $ref: "#/components/schemas/DeletionPlan" }
+  /api/tasks/{id}/delete-confirm:
+    parameters:
+      - $ref: "#/components/parameters/Id"
+    post:
+      operationId: confirmTaskDeletion
+      summary: 确认级联删除、保留子任务或取消
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [version, mode]
+              properties:
+                version: { $ref: "#/components/schemas/Version" }
+                mode:
+                  type: string
+                  enum: [cascade, detach, cancel]
+                  description: cascade 删除父子任务，detach 删除父任务并将子任务解除关联，cancel 取消
+      responses:
+        "200":
+          description: 已取消，无任务写入
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status: { const: cancelled }
+        "204":
+          description: 父子任务变更已一次保存
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "409": { $ref: "#/components/responses/Conflict" }
 components:
+  parameters:
+    Id:
+      name: id
+      in: path
+      required: true
+      schema: { $ref: "#/components/schemas/TaskId" }
   schemas:
+    TaskId:
+      type: string
+      minLength: 1
+      maxLength: 200
+      description: 服务端为新任务生成 UUID，已有清单可包含旧式 ID
     Title:
       type: string
       description: 首尾空白会自动去除，去除后长度应为 1 至 200
       minLength: 1
       maxLength: 200
+    Date:
+      type: string
+      format: date
+      description: 仅日期，格式为 YYYY-MM-DD
+    Priority: { type: string, enum: [low, medium, high] }
+    Effort: { type: string, enum: [small, medium, large] }
+    Version:
+      {
+        type: string,
+        pattern: "^[a-f0-9]{64}$",
+        description: 绑定父任务与直接子任务范围的一次性版本，10 分钟内有效,
+      }
     Task:
       type: object
       required: [id, title, done]
       properties:
-        id: { type: string, format: uuid }
-        title: { $ref: "#/components/schemas/Title" }
+        id: { type: string }
+        title: { type: string }
         done: { type: boolean }
+        dueDate: { $ref: "#/components/schemas/Date" }
+        priority:
+          anyOf:
+            - $ref: "#/components/schemas/Priority"
+            - type: number
+              description: 为兼容历史扩展字段，仅在读取旧数据时可能出现
+        effort: { $ref: "#/components/schemas/Effort" }
+        parentId: { $ref: "#/components/schemas/TaskId" }
+    WritableAttributes:
+      type: object
+      properties:
+        title: { $ref: "#/components/schemas/Title" }
+        dueDate:
+          anyOf: [{ $ref: "#/components/schemas/Date" }, { type: "null" }]
+        priority:
+          anyOf: [{ $ref: "#/components/schemas/Priority" }, { type: "null" }]
+        effort:
+          anyOf: [{ $ref: "#/components/schemas/Effort" }, { type: "null" }]
+        parentId:
+          anyOf: [{ $ref: "#/components/schemas/TaskId" }, { type: "null" }]
+          description: 父任务必须存在且自身无父任务，null 解除关联
+    CreateTask:
+      type: object
+      allOf: [{ $ref: "#/components/schemas/WritableAttributes" }]
+      required: [title]
+      unevaluatedProperties: false
+    TreeEntry:
+      type: object
+      allOf: [{ $ref: "#/components/schemas/CreateTask" }]
+      properties:
+        parentId: { type: "null", description: 父子关系由服务端建立，不能另外指定父任务 }
+    UpdateTask:
+      type: object
+      allOf: [{ $ref: "#/components/schemas/WritableAttributes" }]
+      minProperties: 1
+      unevaluatedProperties: false
+      description: 缺失字段保留，显式 null 清除可选字段
+      properties:
+        done: { type: boolean }
+    DeletionPlan:
+      type: object
+      required: [id, title, version, children]
+      properties:
+        id: { $ref: "#/components/schemas/TaskId" }
+        title: { type: string }
+        version: { $ref: "#/components/schemas/Version" }
+        children:
+          type: array
+          items: { $ref: "#/components/schemas/Task" }
     Error:
       type: object
       required: [error]
@@ -99,6 +265,11 @@ components:
           schema: { $ref: "#/components/schemas/Error" }
     NotFound:
       description: 任务不存在
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Conflict:
+      description: 父子关系无效，或删除确认的版本已经失效
       content:
         application/json:
           schema: { $ref: "#/components/schemas/Error" }

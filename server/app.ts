@@ -1,11 +1,11 @@
 import { resolve } from "node:path";
 import express, { type ErrorRequestHandler } from "express";
-import { chatRequestSchema, type ChatMessage } from "../shared/chat.ts";
+import { chatRequestSchema, type ChatMessage, type ChatReply } from "../shared/chat.ts";
 import type { TaskStore } from "./task-store.ts";
 import { taskRouter } from "./tasks.ts";
 
 interface AppDependencies {
-  reply(messages: ChatMessage[]): Promise<string>;
+  reply(messages: ChatMessage[]): Promise<string | ChatReply>;
   tasks: TaskStore;
 }
 
@@ -19,7 +19,7 @@ export function createApp({ reply, tasks }: AppDependencies) {
       return res.status(400).json({ error: "请提供对话记录，并以用户消息结尾。" });
     }
     const answer = await reply(input.data.messages);
-    res.json({ reply: answer });
+    res.json(typeof answer === "string" ? { reply: answer } : answer);
   });
 
   app.use("/api/tasks", taskRouter(tasks));
@@ -38,6 +38,6 @@ const handleApiError: ErrorRequestHandler = (error, _req, res, _next) => {
   if (error.type === "entity.too.large") {
     return res.status(413).json({ error: "对话太长，请刷新后开始新的对话。" });
   }
-  console.error(error);
+  console.error("任务服务请求处理失败。");
   res.status(500).json({ error: "服务暂时无法处理请求，请稍后重试。" });
 };
